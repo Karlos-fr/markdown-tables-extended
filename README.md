@@ -9,6 +9,7 @@ Adds interactive tables to VS Code's built-in Markdown preview.
 - Sticky table headers while scrolling large Markdown tables.
 - Column filter popovers from each header.
 - Multi-value filters with search.
+- Visible marker on filtered columns.
 - Quick filter actions to select visible values, clear all selections, reset a filter, or apply it.
 - Search-and-apply filtering: type a value and apply to keep only the matching visible values.
 - Clickable column sorting.
@@ -29,13 +30,13 @@ npm run package
 This creates a file like:
 
 ```text
-markdown-tables-extended-0.0.3.vsix
+markdown-tables-extended-0.0.6.vsix
 ```
 
 Install it from the command line:
 
 ```powershell
-code --install-extension .\markdown-tables-extended-0.0.3.vsix
+code --install-extension .\markdown-tables-extended-0.0.6.vsix
 ```
 
 Or install it from VS Code:

@@ -84,6 +84,7 @@
       button.type = "button";
       button.className = "mte-filter-button";
       button.setAttribute("aria-label", "Filtrer cette colonne");
+      button.title = "Filtrer";
       button.setAttribute("aria-haspopup", "dialog");
       button.setAttribute("aria-expanded", "false");
       button.textContent = FILTER_ICON;
@@ -471,6 +472,13 @@
     table.querySelectorAll("thead th").forEach((header, index) => {
       header.classList.toggle("mte-filtered", state.filters.has(index));
       header.classList.toggle("mte-sorted", state.sort?.columnIndex === index);
+
+      const filterButton = header.querySelector(".mte-filter-button");
+      if (filterButton) {
+        const isFiltered = state.filters.has(index);
+        filterButton.title = isFiltered ? "Filtre actif" : "Filtrer";
+        filterButton.setAttribute("aria-label", isFiltered ? "Filtre actif sur cette colonne" : "Filtrer cette colonne");
+      }
 
       const sortButton = header.querySelector(".mte-sort-button");
       if (!sortButton) {

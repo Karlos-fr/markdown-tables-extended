@@ -94,12 +94,17 @@ button {
 
 .sortButton,
 .filterButton {
+  position: relative;
   width: 18px;
   height: 18px;
   padding: 0;
   color: var(--vscode-descriptionForeground);
   background: transparent;
   border: 1px solid transparent;
+}
+
+.filterButton.active {
+  color: var(--vscode-notificationsWarningIcon-foreground, #cca700);
 }
 
 .sortButton:hover,
@@ -173,7 +178,7 @@ button {
 .filterToolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .filterOption {
@@ -191,9 +196,10 @@ button {
 
 .iconButton {
   display: inline-grid;
+  flex: 0 0 26px;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   color: var(--vscode-button-secondaryForeground);
   background: var(--vscode-button-secondaryBackground);
@@ -202,8 +208,8 @@ button {
 }
 
 .iconButton svg {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -216,11 +222,11 @@ button {
 }
 
 .iconButton.primary {
-  margin-left: auto;
-  color: var(--vscode-button-foreground);
-  background: var(--vscode-button-background);
+  color: var(--vscode-focusBorder);
+  background: var(--vscode-button-secondaryBackground);
+  box-shadow: inset 0 0 0 1px var(--vscode-focusBorder);
 }
 
 .iconButton.primary:hover {
-  background: var(--vscode-button-hoverBackground);
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground));
 }

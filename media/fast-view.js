@@ -245,7 +245,10 @@
       const filterButton = document.createElement("button");
       filterButton.className = "filterButton";
       filterButton.textContent = "\u25be";
-      filterButton.title = "Filter";
+      const isFiltered = filters.has(columnIndex);
+      filterButton.classList.toggle("active", isFiltered);
+      filterButton.title = isFiltered ? "Filtre actif" : "Filtrer";
+      filterButton.setAttribute("aria-label", isFiltered ? "Filtre actif sur cette colonne" : "Filtrer cette colonne");
       filterButton.addEventListener("click", (event) => openFilter(columnIndex, filterButton, event));
 
       const resizeHandle = document.createElement("span");

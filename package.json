@@ -2,7 +2,7 @@
   "name": "markdown-tables-extended",
   "displayName": "Markdown Tables Extended",
   "description": "Interactive Markdown preview tables with sticky headers and column filters.",
-  "version": "0.0.3",
+  "version": "0.0.6",
   "publisher": "local",
   "license": "MIT",
   "repository": {
