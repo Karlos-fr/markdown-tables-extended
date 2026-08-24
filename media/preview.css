@@ -177,6 +177,12 @@
   overflow: auto;
 }
 
+.mte-filter-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .mte-filter-option {
   display: flex;
   align-items: center;
@@ -190,28 +196,41 @@
   white-space: nowrap;
 }
 
-.mte-filter-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 0.5rem;
-}
-
-.mte-filter-actions button {
-  padding: 0.35rem 0.6rem;
-  color: var(--vscode-button-foreground);
-  background: var(--vscode-button-background);
+.mte-icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 1.7rem;
+  height: 1.7rem;
+  padding: 0;
+  color: var(--vscode-button-secondaryForeground);
+  background: var(--vscode-button-secondaryBackground);
   border: 0;
   border-radius: 4px;
   cursor: pointer;
 }
 
-.mte-filter-actions button:hover {
-  background: var(--vscode-button-hoverBackground);
+.mte-icon-button svg {
+  width: 1rem;
+  height: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-.mte-filter-actions button.secondary {
-  color: var(--vscode-button-secondaryForeground);
-  background: var(--vscode-button-secondaryBackground);
+.mte-icon-button:hover {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground));
+}
+
+.mte-icon-button.primary {
+  margin-left: auto;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+}
+
+.mte-icon-button.primary:hover {
+  background: var(--vscode-button-hoverBackground);
 }
 
 .mte-filter-empty {

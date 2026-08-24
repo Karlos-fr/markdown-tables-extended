@@ -9,13 +9,19 @@
 
   let activePopover = null;
   let enhanceScheduled = false;
+  const TABLE_STATE_STORAGE_KEY = "markdownTablesExtended.tableStates";
+  const tableStates = loadTableStates();
 
   function normalize(value) {
     return value.replace(/\s+/g, " ").trim();
   }
 
   function enhanceTables() {
-    document.querySelectorAll("table.mte-table:not([" + ENHANCED + "])").forEach(enhanceTable);
+    document.querySelectorAll("table.mte-table").forEach((table, index) => {
+      if (!table.hasAttribute(ENHANCED)) {
+        enhanceTable(table, getTableKey(table, index));
+      }
+    });
   }
 
   function scheduleEnhanceTables() {
@@ -30,7 +36,7 @@
     });
   }
 
-  function enhanceTable(table) {
+  function enhanceTable(table, tableKey) {
     const headers = Array.from(table.querySelectorAll("thead th"));
     const body = table.tBodies[0];
 
@@ -48,11 +54,13 @@
 
     ensureColumnGroup(table, headers.length);
 
+    const savedState = getSavedTableState(tableKey);
     const state = {
-      filters: new Map(),
+      filters: savedState.filters,
       originalRows: Array.from(body.rows),
       rows: Array.from(body.rows),
-      sort: null
+      sort: savedState.sort,
+      tableKey
     };
 
     headers.forEach((header, columnIndex) => {
@@ -105,6 +113,10 @@
     });
 
     table.setAttribute(ENHANCED, "true");
+
+    if (state.sort || state.filters.size) {
+      applyTableState(table, state, { persist: false });
+    }
   }
 
   function openFilterPopover(table, state, header, button, columnIndex) {
@@ -125,10 +137,13 @@
 
     const values = getColumnValues(state.rows, columnIndex);
     const selected = new Set(state.filters.get(columnIndex) || values);
+    const getMatchingValues = () => {
+      const query = normalize(search.value).toLocaleLowerCase();
+      return values.filter((value) => value.toLocaleLowerCase().includes(query));
+    };
 
     const renderValues = () => {
-      const query = normalize(search.value).toLocaleLowerCase();
-      const matchingValues = values.filter((value) => value.toLocaleLowerCase().includes(query));
+      const matchingValues = getMatchingValues();
       const renderedValues = matchingValues.slice(0, MAX_RENDERED_FILTER_VALUES);
       valuesContainer.replaceChildren();
 
@@ -170,35 +185,45 @@
       }
     };
 
-    const clearButton = document.createElement("button");
-    clearButton.type = "button";
-    clearButton.className = "secondary";
-    clearButton.textContent = "Effacer";
+    const toolbar = document.createElement("div");
+    toolbar.className = "mte-filter-toolbar";
+
+    const selectAllButton = createIconButton("Cocher les valeurs affichées", "M4 7.5 8 11.5 16 3.5 M4 13.5 8 17.5 20 5.5");
+    selectAllButton.addEventListener("click", () => {
+      getMatchingValues().forEach((value) => selected.add(value));
+      renderValues();
+    });
+
+    const selectNoneButton = createIconButton("Tout décocher", "M5 5 19 19 M19 5 5 19");
+    selectNoneButton.addEventListener("click", () => {
+      selected.clear();
+      renderValues();
+    });
+
+    const clearButton = createIconButton("Effacer le filtre", "M4 6h16 M10 11v6 M14 11v6 M6 6l1 14h10l1-14 M9 6V4h6v2");
     clearButton.addEventListener("click", () => {
       state.filters.delete(columnIndex);
       applyTableState(table, state);
       closePopover();
     });
 
-    const applyButton = document.createElement("button");
-    applyButton.type = "button";
-    applyButton.textContent = "Appliquer";
+    const applyButton = createIconButton("Appliquer le filtre", "M4 12.5 9 17.5 20 6.5");
+    applyButton.classList.add("primary");
     applyButton.addEventListener("click", () => {
-      if (selected.size === values.length) {
+      const nextSelected = getAppliedSelection(search, selected, values, getMatchingValues);
+      if (nextSelected.size === values.length) {
         state.filters.delete(columnIndex);
       } else {
-        state.filters.set(columnIndex, selected);
+        state.filters.set(columnIndex, nextSelected);
       }
       applyTableState(table, state);
       closePopover();
     });
 
-    const actions = document.createElement("div");
-    actions.className = "mte-filter-actions";
-    actions.append(clearButton, applyButton);
+    toolbar.append(selectAllButton, selectNoneButton, clearButton, applyButton);
 
     search.addEventListener("input", renderValues);
-    popover.append(search, valuesContainer, actions);
+    popover.append(search, toolbar, valuesContainer);
     document.body.appendChild(popover);
     positionPopover(popover, button);
 
@@ -226,6 +251,79 @@
 
     setTimeout(() => document.addEventListener("click", outsideClick, true), 0);
     document.addEventListener("keydown", onKeyDown, true);
+  }
+
+  function createIconButton(label, pathData) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mte-icon-button";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + pathData + '"></path></svg>';
+    return button;
+  }
+
+  function getAppliedSelection(search, selected, values, getMatchingValues) {
+    if (!normalize(search.value)) {
+      return new Set(selected);
+    }
+
+    return new Set(getMatchingValues().filter((value) => selected.has(value)));
+  }
+
+  function getTableKey(table, index) {
+    const headers = Array.from(table.querySelectorAll("thead th"))
+      .map((header) => normalize(header.textContent || ""))
+      .join("\u001f");
+    return index + ":" + headers;
+  }
+
+  function getSavedTableState(tableKey) {
+    const savedState = tableStates.get(tableKey);
+
+    return {
+      filters: cloneFilters(savedState?.filters),
+      sort: savedState?.sort ? { ...savedState.sort } : null
+    };
+  }
+
+  function saveTableState(state) {
+    tableStates.set(state.tableKey, {
+      filters: cloneFilters(state.filters),
+      sort: state.sort ? { ...state.sort } : null
+    });
+    saveTableStates();
+  }
+
+  function cloneFilters(filters) {
+    return new Map(Array.from(filters || [], ([columnIndex, values]) => [columnIndex, new Set(values)]));
+  }
+
+  function loadTableStates() {
+    try {
+      const stored = JSON.parse(sessionStorage.getItem(TABLE_STATE_STORAGE_KEY) || "[]");
+      return new Map(stored.map(([tableKey, state]) => [
+        tableKey,
+        {
+          filters: new Map((state.filters || []).map(([columnIndex, values]) => [Number(columnIndex), new Set(values)])),
+          sort: state.sort || null
+        }
+      ]));
+    } catch {
+      return new Map();
+    }
+  }
+
+  function saveTableStates() {
+    const serialized = Array.from(tableStates, ([tableKey, state]) => [
+      tableKey,
+      {
+        filters: Array.from(state.filters, ([columnIndex, values]) => [columnIndex, Array.from(values)]),
+        sort: state.sort
+      }
+    ]);
+
+    sessionStorage.setItem(TABLE_STATE_STORAGE_KEY, JSON.stringify(serialized));
   }
 
   function closePopover() {
@@ -323,7 +421,13 @@
     applyTableState(table, state);
   }
 
-  function applyTableState(table, state) {
+  function applyTableState(table, state, options = {}) {
+    const shouldPersist = options.persist !== false;
+
+    if (shouldPersist) {
+      saveTableState(state);
+    }
+
     applySort(table, state);
     applyFilters(table, state);
     applyHeaderState(table, state);

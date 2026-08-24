@@ -65,6 +65,7 @@ button {
   overflow: hidden;
   background: #252525;
   border-bottom: 1px solid var(--vscode-panel-border);
+  will-change: transform;
 }
 
 .headerCell,
@@ -169,6 +170,12 @@ button {
   overflow: auto;
 }
 
+.filterToolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .filterOption {
   display: flex;
   gap: 6px;
@@ -182,8 +189,38 @@ button {
   white-space: nowrap;
 }
 
-.filterActions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
+.iconButton {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--vscode-button-secondaryForeground);
+  background: var(--vscode-button-secondaryBackground);
+  border: 0;
+  border-radius: 4px;
+}
+
+.iconButton svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.iconButton:hover {
+  background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground));
+}
+
+.iconButton.primary {
+  margin-left: auto;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+}
+
+.iconButton.primary:hover {
+  background: var(--vscode-button-hoverBackground);
 }

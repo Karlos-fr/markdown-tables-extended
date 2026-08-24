@@ -1,6 +1,7 @@
 "use strict";
 
 const vscode = require("vscode");
+const path = require("path");
 
 const FAST_VIEW_REFRESH_DELAY = 400;
 
@@ -161,6 +162,7 @@ function getFastTableHtml(context, webview, document, tables) {
   const nonce = getNonce();
   const payload = escapeHtml(JSON.stringify({
     fileName: document.fileName,
+    updatedAt: Date.now(),
     tables
   }));
 
@@ -195,18 +197,42 @@ function getFastTableHtml(context, webview, document, tables) {
 
 function watchFastTableDocument(panel, document) {
   let refreshTimer;
+  let refreshInProgress = false;
+  let lastText = document.getText();
+  let revision = 0;
 
-  const refresh = () => {
-    const latestDocument = vscode.workspace.textDocuments.find((candidate) => candidate.uri.toString() === document.uri.toString());
-    if (!latestDocument) {
+  const refresh = async (force = false) => {
+    if (refreshInProgress) {
       return;
     }
 
-    panel.webview.postMessage({
-      type: "tablesUpdated",
-      fileName: latestDocument.fileName,
-      tables: extractMarkdownTables(latestDocument.getText())
-    });
+    refreshInProgress = true;
+    const latestDocument = vscode.workspace.textDocuments.find((candidate) => candidate.uri.toString() === document.uri.toString());
+    try {
+      const text = latestDocument ? latestDocument.getText() : await readWorkspaceFile(document.uri);
+      if (text === undefined || (!force && text === lastText)) {
+        return;
+      }
+
+      lastText = text;
+      revision += 1;
+      await panel.webview.postMessage({
+        type: "tablesUpdated",
+        fileName: document.fileName,
+        updatedAt: Date.now(),
+        revision,
+        tables: extractMarkdownTables(text)
+      });
+    } finally {
+      refreshInProgress = false;
+    }
+  };
+
+  const queueRefresh = (delay = FAST_VIEW_REFRESH_DELAY) => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refresh();
+    }, delay);
   };
 
   const changeSubscription = vscode.workspace.onDidChangeTextDocument((event) => {
@@ -214,14 +240,12 @@ function watchFastTableDocument(panel, document) {
       return;
     }
 
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, FAST_VIEW_REFRESH_DELAY);
+    queueRefresh();
   });
 
   const saveSubscription = vscode.workspace.onDidSaveTextDocument((savedDocument) => {
     if (savedDocument.uri.toString() === document.uri.toString()) {
-      clearTimeout(refreshTimer);
-      refresh();
+      queueRefresh(0);
     }
   });
 
@@ -231,12 +255,44 @@ function watchFastTableDocument(panel, document) {
     }
   });
 
+  const messageSubscription = panel.webview.onDidReceiveMessage((message) => {
+    if (message?.type === "webviewReady" || message?.type === "requestRefresh") {
+      refresh(true);
+    }
+  });
+
+  const fileWatcher = createFastViewFileWatcher(document.uri);
+  fileWatcher?.onDidChange(() => queueRefresh());
+  fileWatcher?.onDidCreate(() => queueRefresh());
+  fileWatcher?.onDidDelete(() => queueRefresh());
+
   panel.onDidDispose(() => {
     clearTimeout(refreshTimer);
     changeSubscription.dispose();
     saveSubscription.dispose();
     closeSubscription.dispose();
+    messageSubscription.dispose();
+    fileWatcher?.dispose();
   });
+}
+
+async function readWorkspaceFile(uri) {
+  try {
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    return Buffer.from(bytes).toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function createFastViewFileWatcher(uri) {
+  if (uri.scheme !== "file") {
+    return undefined;
+  }
+
+  const folder = vscode.Uri.file(path.dirname(uri.fsPath));
+  const pattern = new vscode.RelativePattern(folder, path.basename(uri.fsPath));
+  return vscode.workspace.createFileSystemWatcher(pattern);
 }
 
 function escapeHtml(value) {

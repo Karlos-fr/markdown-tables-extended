@@ -3,8 +3,10 @@
   const OVERSCAN = 16;
   const MAX_FILTER_VALUES = 500;
   const MIN_COLUMN_WIDTH = 64;
+  const vscode = acquireVsCodeApi();
 
   let data = JSON.parse(document.getElementById("mte-data").textContent);
+  const savedViewState = vscode.getState() || {};
   const tableSelect = document.getElementById("tableSelect");
   const summary = document.getElementById("summary");
   const header = document.getElementById("header");
@@ -12,23 +14,30 @@
   const spacer = document.getElementById("spacer");
   const rowsLayer = document.getElementById("rows");
 
-  let currentTableIndex = 0;
-  let columnWidths = [];
-  let sort = null;
-  let filters = new Map();
+  let currentTableIndex = findSavedTableIndex(savedViewState);
+  let columnWidths = Array.isArray(savedViewState.columnWidths) ? savedViewState.columnWidths : [];
+  let sort = savedViewState.sort || null;
+  let filters = deserializeFilters(savedViewState.filters);
   let viewRows = [];
   let activePopover = null;
 
   tableSelect.addEventListener("change", () => {
     currentTableIndex = Number(tableSelect.value);
+    columnWidths = [];
     sort = null;
     filters = new Map();
     closePopover();
     initializeTable();
   });
 
-  viewport.addEventListener("scroll", renderRows);
-  window.addEventListener("resize", renderRows);
+  viewport.addEventListener("scroll", () => {
+    syncHeaderScroll();
+    renderRows();
+  });
+  window.addEventListener("resize", () => {
+    syncHeaderScroll();
+    renderRows();
+  });
   window.addEventListener("message", (event) => {
     if (event.data?.type === "tablesUpdated") {
       updateData(event.data);
@@ -37,6 +46,7 @@
 
   renderTableOptions();
   initializeTable();
+  vscode.postMessage({ type: "webviewReady" });
 
   function initializeTable() {
     const table = getTable();
@@ -45,12 +55,13 @@
       return;
     }
 
+    const existingWidths = columnWidths;
     columnWidths = table.headers.map((headerText, index) => {
-      return estimateColumnWidth(table, headerText, index);
+      return existingWidths[index] || estimateColumnWidth(table, headerText, index);
     });
 
+    reconcileStateWithTable(table);
     applyState();
-    renderHeader();
   }
 
   function getTable() {
@@ -73,14 +84,21 @@
 
   function updateData(nextData) {
     const previousWidths = columnWidths;
-    const previousStartLine = getTable()?.startLine;
+    const previousTable = getTable();
+    const previousStartLine = previousTable?.startLine;
+    const previousIdentity = previousTable ? getTableIdentity(previousTable) : undefined;
 
     data = {
       fileName: nextData.fileName,
+      updatedAt: nextData.updatedAt,
+      revision: nextData.revision,
       tables: nextData.tables
     };
 
-    const matchingIndex = data.tables.findIndex((table) => table.startLine === previousStartLine);
+    let matchingIndex = data.tables.findIndex((table) => table.startLine === previousStartLine);
+    if (matchingIndex < 0 && previousIdentity) {
+      matchingIndex = data.tables.findIndex((table) => getTableIdentity(table) === previousIdentity);
+    }
     currentTableIndex = matchingIndex >= 0 ? matchingIndex : Math.min(currentTableIndex, Math.max(0, data.tables.length - 1));
     closePopover();
     renderTableOptions();
@@ -94,6 +112,45 @@
     columnWidths = table.headers.map((headerText, index) => previousWidths[index] || estimateColumnWidth(table, headerText, index));
     reconcileStateWithTable(table);
     applyState();
+  }
+
+  function getTableIdentity(table) {
+    return table.headers.join("\u001f");
+  }
+
+  function findSavedTableIndex(savedState) {
+    let index = data.tables.findIndex((table) => table.startLine === savedState.tableStartLine);
+    if (index < 0 && savedState.tableIdentity) {
+      index = data.tables.findIndex((table) => getTableIdentity(table) === savedState.tableIdentity);
+    }
+    if (index < 0 && Number.isInteger(savedState.currentTableIndex)) {
+      index = savedState.currentTableIndex;
+    }
+    return Math.min(Math.max(index, 0), Math.max(0, data.tables.length - 1));
+  }
+
+  function deserializeFilters(serializedFilters) {
+    if (!Array.isArray(serializedFilters)) {
+      return new Map();
+    }
+
+    return new Map(serializedFilters.map(([columnIndex, values]) => [Number(columnIndex), new Set(values)]));
+  }
+
+  function persistViewState() {
+    const table = getTable();
+    if (!table) {
+      return;
+    }
+
+    vscode.setState({
+      currentTableIndex,
+      tableStartLine: table.startLine,
+      tableIdentity: getTableIdentity(table),
+      columnWidths,
+      sort,
+      filters: Array.from(filters, ([columnIndex, values]) => [columnIndex, Array.from(values)])
+    });
   }
 
   function estimateColumnWidth(table, headerText, index) {
@@ -121,7 +178,7 @@
     header.replaceChildren();
     rowsLayer.replaceChildren();
     spacer.style.height = "0";
-    summary.textContent = "No Markdown table found";
+    summary.textContent = "No Markdown table found" + getRefreshLabel();
   }
 
   function getGridTemplate() {
@@ -156,15 +213,18 @@
 
     spacer.style.height = viewRows.length * ROW_HEIGHT + "px";
     rowsLayer.style.width = columnWidths.reduce((total, width) => total + width, 0) + "px";
-    summary.textContent = viewRows.length + " visible rows / " + table.rows.length + " rows";
+    summary.textContent = viewRows.length + " visible rows / " + table.rows.length + " rows" + getRefreshLabel();
     renderHeader();
+    syncHeaderScroll();
     renderRows();
+    persistViewState();
   }
 
   function renderHeader() {
     const table = getTable();
     header.replaceChildren();
     header.style.gridTemplateColumns = getGridTemplate();
+    header.style.width = columnWidths.reduce((total, width) => total + width, 0) + "px";
 
     table.headers.forEach((label, columnIndex) => {
       const cell = document.createElement("div");
@@ -195,6 +255,12 @@
       cell.append(text, sortButton, filterButton, resizeHandle);
       header.appendChild(cell);
     });
+
+    syncHeaderScroll();
+  }
+
+  function syncHeaderScroll() {
+    header.style.transform = "translateX(" + -viewport.scrollLeft + "px)";
   }
 
   function renderRows() {
@@ -244,6 +310,10 @@
     const values = Array.from(new Set(table.rows.map((row) => String(row[columnIndex] || ""))))
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
     const selected = new Set(filters.get(columnIndex) || values);
+    const getMatches = () => {
+      const query = search.value.trim().toLocaleLowerCase();
+      return values.filter((value) => value.toLocaleLowerCase().includes(query));
+    };
 
     const popover = document.createElement("div");
     popover.className = "filterPopover";
@@ -256,8 +326,7 @@
     list.className = "filterValues";
 
     const renderValues = () => {
-      const query = search.value.trim().toLocaleLowerCase();
-      const matches = values.filter((value) => value.toLocaleLowerCase().includes(query));
+      const matches = getMatches();
       list.replaceChildren();
 
       matches.slice(0, MAX_FILTER_VALUES).forEach((value) => {
@@ -282,31 +351,44 @@
       });
     };
 
-    const clear = document.createElement("button");
-    clear.textContent = "Clear";
+    const toolbar = document.createElement("div");
+    toolbar.className = "filterToolbar";
+
+    const selectAll = createIconButton("Cocher les valeurs affichées", "M4 7.5 8 11.5 16 3.5 M4 13.5 8 17.5 20 5.5");
+    selectAll.addEventListener("click", () => {
+      getMatches().forEach((value) => selected.add(value));
+      renderValues();
+    });
+
+    const selectNone = createIconButton("Tout décocher", "M5 5 19 19 M19 5 5 19");
+    selectNone.addEventListener("click", () => {
+      selected.clear();
+      renderValues();
+    });
+
+    const clear = createIconButton("Effacer le filtre", "M4 6h16 M10 11v6 M14 11v6 M6 6l1 14h10l1-14 M9 6V4h6v2");
     clear.addEventListener("click", () => {
       filters.delete(columnIndex);
       closePopover();
       applyState();
     });
 
-    const apply = document.createElement("button");
-    apply.textContent = "Apply";
+    const apply = createIconButton("Appliquer le filtre", "M4 12.5 9 17.5 20 6.5");
+    apply.classList.add("primary");
     apply.addEventListener("click", () => {
-      if (selected.size === values.length) {
+      const nextSelected = getAppliedSelection(search, selected, values, getMatches);
+      if (nextSelected.size === values.length) {
         filters.delete(columnIndex);
       } else {
-        filters.set(columnIndex, selected);
+        filters.set(columnIndex, nextSelected);
       }
       closePopover();
       applyState();
     });
 
-    const actions = document.createElement("div");
-    actions.className = "filterActions";
-    actions.append(clear, apply);
+    toolbar.append(selectAll, selectNone, clear, apply);
     search.addEventListener("input", renderValues);
-    popover.append(search, list, actions);
+    popover.append(search, toolbar, list);
     document.body.appendChild(popover);
 
     const rect = anchor.getBoundingClientRect();
@@ -316,6 +398,32 @@
     activePopover = popover;
     renderValues();
     search.focus();
+  }
+
+  function createIconButton(label, pathData) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "iconButton";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + pathData + '"></path></svg>';
+    return button;
+  }
+
+  function getAppliedSelection(search, selected, values, getMatches) {
+    if (!search.value.trim()) {
+      return new Set(selected);
+    }
+
+    return new Set(getMatches().filter((value) => selected.has(value)));
+  }
+
+  function getRefreshLabel() {
+    if (!data.updatedAt) {
+      return "";
+    }
+
+    return " - Actualisation auto : " + new Date(data.updatedAt).toLocaleTimeString();
   }
 
   function closePopover() {
@@ -339,6 +447,7 @@
     function onMouseUp() {
       document.removeEventListener("mousemove", onMouseMove, true);
       document.removeEventListener("mouseup", onMouseUp, true);
+      persistViewState();
     }
 
     document.addEventListener("mousemove", onMouseMove, true);
