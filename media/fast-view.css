@@ -94,7 +94,6 @@ button {
 
 .sortButton,
 .filterButton {
-  position: relative;
   width: 18px;
   height: 18px;
   padding: 0;

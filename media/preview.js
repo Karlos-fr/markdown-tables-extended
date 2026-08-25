@@ -6,9 +6,14 @@
   const SORT_DESC_ICON = "\u2193";
   const MIN_COLUMN_WIDTH = 56;
   const MAX_RENDERED_FILTER_VALUES = 500;
+  const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  const normalizedCellCache = new WeakMap();
 
   let activePopover = null;
   let enhanceScheduled = false;
+  let observer;
+  let nextStateId = 1;
+  const pendingEnhanceRoots = new Set();
   const TABLE_STATE_STORAGE_KEY = "markdownTablesExtended.tableStates";
   const tableStates = loadTableStates();
 
@@ -16,15 +21,31 @@
     return value.replace(/\s+/g, " ").trim();
   }
 
-  function enhanceTables() {
-    document.querySelectorAll("table.mte-table").forEach((table, index) => {
+  function enhanceTables(root = document) {
+    const tables = [];
+    const claimedStateIds = new Set(
+      Array.from(document.querySelectorAll("table[data-mte-state-id]"), (table) => table.dataset.mteStateId)
+    );
+    if (root instanceof Element && root.matches("table.mte-table")) {
+      tables.push(root);
+    }
+    root.querySelectorAll?.("table.mte-table").forEach((table) => tables.push(table));
+
+    tables.forEach((table) => {
+      if (table.dataset.mteStateId) {
+        claimedStateIds.add(table.dataset.mteStateId);
+      }
       if (!table.hasAttribute(ENHANCED)) {
-        enhanceTable(table, getTableKey(table, index));
+        const index = Array.from(document.querySelectorAll("table.mte-table")).indexOf(table);
+        const resolvedState = resolveTableState(table, index, claimedStateIds);
+        claimedStateIds.add(resolvedState.id);
+        runWithoutObservation(() => enhanceTable(table, resolvedState));
       }
     });
   }
 
-  function scheduleEnhanceTables() {
+  function scheduleEnhanceTables(root = document) {
+    pendingEnhanceRoots.add(root);
     if (enhanceScheduled) {
       return;
     }
@@ -32,11 +53,40 @@
     enhanceScheduled = true;
     requestAnimationFrame(() => {
       enhanceScheduled = false;
-      enhanceTables();
+      const roots = Array.from(pendingEnhanceRoots);
+      pendingEnhanceRoots.clear();
+      if (roots.includes(document)) {
+        enhanceTables(document);
+      } else {
+        roots.forEach((pendingRoot) => enhanceTables(pendingRoot));
+      }
+      const activeStateIds = new Set(
+        Array.from(document.querySelectorAll("table[data-mte-state-id]"), (table) => table.dataset.mteStateId)
+      );
+      pruneTableStates(activeStateIds);
+      saveTableStates();
     });
   }
 
-  function enhanceTable(table, tableKey) {
+  function runWithoutObservation(callback) {
+    if (!observer) {
+      return callback();
+    }
+
+    observer.disconnect();
+    try {
+      return callback();
+    } finally {
+      observer.takeRecords();
+      observeDocument();
+    }
+  }
+
+  function observeDocument() {
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function enhanceTable(table, resolvedState) {
     const headers = Array.from(table.querySelectorAll("thead th"));
     const body = table.tBodies[0];
 
@@ -54,13 +104,15 @@
 
     ensureColumnGroup(table, headers.length);
 
-    const savedState = getSavedTableState(tableKey);
+    table.dataset.mteStateId = resolvedState.id;
     const state = {
-      filters: savedState.filters,
+      filters: cloneFilters(resolvedState.filters),
+      columnValues: new Map(),
+      descriptor: resolvedState.descriptor,
       originalRows: Array.from(body.rows),
       rows: Array.from(body.rows),
-      sort: savedState.sort,
-      tableKey
+      sort: resolvedState.sort ? { ...resolvedState.sort } : null,
+      tableKey: resolvedState.id
     };
 
     headers.forEach((header, columnIndex) => {
@@ -90,7 +142,7 @@
       button.textContent = FILTER_ICON;
       button.addEventListener("click", (event) => {
         event.stopPropagation();
-        openFilterPopover(table, state, header, button, columnIndex);
+        openFilterPopover(table, state, button, columnIndex);
       });
 
       const content = document.createElement("span");
@@ -120,7 +172,7 @@
     }
   }
 
-  function openFilterPopover(table, state, header, button, columnIndex) {
+  function openFilterPopover(table, state, button, columnIndex) {
     closePopover();
 
     const popover = document.createElement("div");
@@ -136,11 +188,12 @@
     const valuesContainer = document.createElement("div");
     valuesContainer.className = "mte-filter-values";
 
-    const values = getColumnValues(state.rows, columnIndex);
-    const selected = new Set(state.filters.get(columnIndex) || values);
+    const values = getColumnValues(state, columnIndex);
+    const searchableValues = new Map(values.map((value) => [value, value.toLocaleLowerCase()]));
+    let selected = new Set(state.filters.get(columnIndex) || values);
     const getMatchingValues = () => {
       const query = normalize(search.value).toLocaleLowerCase();
-      return values.filter((value) => value.toLocaleLowerCase().includes(query));
+      return values.filter((value) => searchableValues.get(value).includes(query));
     };
 
     const renderValues = () => {
@@ -148,7 +201,7 @@
       const renderedValues = matchingValues.slice(0, MAX_RENDERED_FILTER_VALUES);
       valuesContainer.replaceChildren();
 
-      renderedValues.forEach((value, index) => {
+      renderedValues.forEach((value) => {
           const option = document.createElement("label");
           option.className = "mte-filter-option";
 
@@ -211,7 +264,7 @@
     const applyButton = createIconButton("Appliquer le filtre", "M4 12.5 9 17.5 20 6.5");
     applyButton.classList.add("primary");
     applyButton.addEventListener("click", () => {
-      const nextSelected = getAppliedSelection(search, selected, values, getMatchingValues);
+      const nextSelected = new Set(selected);
       if (nextSelected.size === values.length) {
         state.filters.delete(columnIndex);
       } else {
@@ -223,7 +276,10 @@
 
     toolbar.append(selectAllButton, selectNoneButton, clearButton, applyButton);
 
-    search.addEventListener("input", renderValues);
+    search.addEventListener("input", () => {
+      selected = new Set(getMatchingValues());
+      renderValues();
+    });
     popover.append(search, toolbar, valuesContainer);
     document.body.appendChild(popover);
     positionPopover(popover, button);
@@ -264,33 +320,105 @@
     return button;
   }
 
-  function getAppliedSelection(search, selected, values, getMatchingValues) {
-    if (!normalize(search.value)) {
-      return new Set(selected);
+  function getTableDescriptor(table, index) {
+    const headers = Array.from(table.querySelectorAll("thead th"))
+      .map((header) => normalize(header.textContent || ""));
+    const rows = Array.from(table.tBodies[0]?.rows || [], (row) => {
+      return Array.from(row.cells, (cell) => normalize(cell.textContent || ""));
+    });
+    const sampleRows = rows.length <= 6 ? rows : [...rows.slice(0, 3), ...rows.slice(-2)];
+    return {
+      columnCount: headers.length,
+      headerSignature: hashValue(headers),
+      sampleSignature: hashValue([headers, sampleRows, rows.length]),
+      occurrence: index,
+      sourceLine: Number(table.dataset.mteSourceLine) || 0
+    };
+  }
+
+  function resolveTableState(table, index, claimedStateIds) {
+    const descriptor = getTableDescriptor(table, index);
+    const candidates = Array.from(tableStates, ([id, state]) => ({ id, state }))
+      .filter((candidate) => {
+        return !claimedStateIds.has(candidate.id) &&
+          candidate.state.descriptor?.headerSignature === descriptor.headerSignature &&
+          candidate.state.descriptor?.columnCount === descriptor.columnCount;
+      });
+    const exactSamples = candidates.filter((candidate) => {
+      return candidate.state.descriptor.sampleSignature === descriptor.sampleSignature;
+    });
+    let match = exactSamples.length === 1 ? exactSamples[0] : findUniqueDescriptorMatch(descriptor, candidates);
+
+    if (!match) {
+      const id = createPreviewStateId();
+      const state = { descriptor, filters: new Map(), misses: 0, sort: null };
+      tableStates.set(id, state);
+      match = { id, state };
+    } else {
+      match.state.descriptor = descriptor;
+      match.state.misses = 0;
     }
 
-    return new Set(getMatchingValues().filter((value) => selected.has(value)));
-  }
-
-  function getTableKey(table, index) {
-    const headers = Array.from(table.querySelectorAll("thead th"))
-      .map((header) => normalize(header.textContent || ""))
-      .join("\u001f");
-    return index + ":" + headers;
-  }
-
-  function getSavedTableState(tableKey) {
-    const savedState = tableStates.get(tableKey);
-
     return {
-      filters: cloneFilters(savedState?.filters),
-      sort: savedState?.sort ? { ...savedState.sort } : null
+      id: match.id,
+      descriptor,
+      filters: match.state.filters,
+      sort: match.state.sort
     };
+  }
+
+  function findUniqueDescriptorMatch(descriptor, candidates) {
+    const ranked = candidates.map((candidate) => {
+      const previous = candidate.state.descriptor;
+      const samplePenalty = previous.sampleSignature === descriptor.sampleSignature ? 0 : 100000;
+      const sourcePenalty = previous.sourceLine && descriptor.sourceLine
+        ? Math.abs(previous.sourceLine - descriptor.sourceLine)
+        : 0;
+      return {
+        candidate,
+        score: samplePenalty + sourcePenalty + Math.abs(previous.occurrence - descriptor.occurrence) * 10
+      };
+    }).sort((left, right) => left.score - right.score);
+    if (!ranked.length || (ranked.length > 1 && ranked[0].score === ranked[1].score)) {
+      return undefined;
+    }
+    return ranked[0].candidate;
+  }
+
+  function pruneTableStates(claimedStateIds) {
+    tableStates.forEach((state, id) => {
+      if (claimedStateIds.has(id)) {
+        state.misses = 0;
+        return;
+      }
+      state.misses = (state.misses || 0) + 1;
+      if (state.misses >= 3) {
+        tableStates.delete(id);
+      }
+    });
+  }
+
+  function createPreviewStateId() {
+    const id = "preview-" + Date.now().toString(36) + "-" + nextStateId.toString(36);
+    nextStateId += 1;
+    return id;
+  }
+
+  function hashValue(value) {
+    const text = JSON.stringify(value);
+    let hash = 2166136261;
+    for (let index = 0; index < text.length; index += 1) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
   }
 
   function saveTableState(state) {
     tableStates.set(state.tableKey, {
+      descriptor: state.descriptor,
       filters: cloneFilters(state.filters),
+      misses: 0,
       sort: state.sort ? { ...state.sort } : null
     });
     saveTableStates();
@@ -306,7 +434,9 @@
       return new Map(stored.map(([tableKey, state]) => [
         tableKey,
         {
+          descriptor: state.descriptor || getLegacyDescriptor(tableKey),
           filters: new Map((state.filters || []).map(([columnIndex, values]) => [Number(columnIndex), new Set(values)])),
+          misses: state.misses || 0,
           sort: state.sort || null
         }
       ]));
@@ -319,12 +449,27 @@
     const serialized = Array.from(tableStates, ([tableKey, state]) => [
       tableKey,
       {
+        descriptor: state.descriptor,
         filters: Array.from(state.filters, ([columnIndex, values]) => [columnIndex, Array.from(values)]),
+        misses: state.misses || 0,
         sort: state.sort
       }
     ]);
 
     sessionStorage.setItem(TABLE_STATE_STORAGE_KEY, JSON.stringify(serialized));
+  }
+
+  function getLegacyDescriptor(tableKey) {
+    const separator = tableKey.indexOf(":");
+    const occurrence = Number(tableKey.slice(0, separator)) || 0;
+    const headers = separator >= 0 ? tableKey.slice(separator + 1).split("\u001f") : [];
+    return {
+      columnCount: headers.length,
+      headerSignature: hashValue(headers),
+      sampleSignature: "",
+      occurrence,
+      sourceLine: 0
+    };
   }
 
   function closePopover() {
@@ -351,12 +496,26 @@
     popover.style.top = top + "px";
   }
 
-  function getColumnValues(rows, columnIndex) {
-    return Array.from(
-      new Set(
-        rows.map((row) => normalize((row.cells[columnIndex]?.textContent || "")))
-      )
-    ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+  function getNormalizedCell(row, columnIndex) {
+    let values = normalizedCellCache.get(row);
+    if (!values) {
+      values = [];
+      normalizedCellCache.set(row, values);
+    }
+    if (!Object.prototype.hasOwnProperty.call(values, columnIndex)) {
+      values[columnIndex] = normalize(row.cells[columnIndex]?.textContent || "");
+    }
+    return values[columnIndex];
+  }
+
+  function getColumnValues(state, columnIndex) {
+    if (!state.columnValues.has(columnIndex)) {
+      const values = Array.from(
+        new Set(state.originalRows.map((row) => getNormalizedCell(row, columnIndex)))
+      ).sort(COLLATOR.compare);
+      state.columnValues.set(columnIndex, values);
+    }
+    return state.columnValues.get(columnIndex);
   }
 
   function ensureColumnGroup(table, columnCount) {
@@ -430,7 +589,7 @@
     }
 
     applySort(table, state);
-    applyFilters(table, state);
+    applyFilters(state);
     applyHeaderState(table, state);
   }
 
@@ -438,7 +597,7 @@
     const body = table.tBodies[0];
     const rows = state.sort ? getSortedRows(state) : state.originalRows;
 
-    rows.forEach((row) => body.appendChild(row));
+    runWithoutObservation(() => rows.forEach((row) => body.appendChild(row)));
     state.rows = rows;
   }
 
@@ -447,21 +606,18 @@
     const multiplier = direction === "asc" ? 1 : -1;
 
     return [...state.originalRows].sort((left, right) => {
-      const leftValue = normalize(left.cells[columnIndex]?.textContent || "");
-      const rightValue = normalize(right.cells[columnIndex]?.textContent || "");
-      const comparison = leftValue.localeCompare(rightValue, undefined, {
-        numeric: true,
-        sensitivity: "base"
-      });
+      const leftValue = getNormalizedCell(left, columnIndex);
+      const rightValue = getNormalizedCell(right, columnIndex);
+      const comparison = COLLATOR.compare(leftValue, rightValue);
 
       return comparison * multiplier;
     });
   }
 
-  function applyFilters(table, state) {
+  function applyFilters(state) {
     state.rows.forEach((row) => {
       const isVisible = Array.from(state.filters.entries()).every(([columnIndex, allowed]) => {
-        const value = normalize(row.cells[columnIndex]?.textContent || "");
+        const value = getNormalizedCell(row, columnIndex);
         return allowed.has(value);
       });
       row.hidden = !isVisible;
@@ -494,14 +650,32 @@
     });
   }
 
-  const observer = new MutationObserver((mutations) => {
-    if (mutations.some((mutation) => mutation.addedNodes.length)) {
-      scheduleEnhanceTables();
-    }
+  observer = new MutationObserver((mutations) => {
+    mutations.forEach((mutation) => {
+      if (mutation.target instanceof Element && mutation.target.closest("table[" + ENHANCED + "]")) {
+        return;
+      }
+      mutation.addedNodes.forEach((node) => {
+        if (!(node instanceof Element)) {
+          return;
+        }
+        scheduleEnhanceTables(node);
+      });
+    });
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  if (document.body) {
+    observeDocument();
+  } else {
+    document.addEventListener("DOMContentLoaded", () => {
+      observeDocument();
+      scheduleEnhanceTables();
+    }, { once: true });
+  }
 
   window.addEventListener("resize", closePopover);
-  document.addEventListener("DOMContentLoaded", scheduleEnhanceTables);
-  scheduleEnhanceTables();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => scheduleEnhanceTables(), { once: true });
+  } else {
+    scheduleEnhanceTables();
+  }
 })();

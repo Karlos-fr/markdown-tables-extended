@@ -2,19 +2,22 @@
 
 const vscode = require("vscode");
 const path = require("path");
+const { applyMetadataOnlyChange } = require("./document-changes");
+const { extractMarkdownTables } = require("./markdown-tables");
+const { diffTableSets, getTableMetadata, getTablePayload, prepareTables } = require("./table-updates");
+const { serializeWebviewPayload } = require("./webview-payload");
 
 const FAST_VIEW_REFRESH_DELAY = 400;
+const fastViewSessions = new Map();
 
 function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand("markdownTablesExtended.openPreview", async (uri) => {
       const targetUri = uri || vscode.window.activeTextEditor?.document.uri;
-
       if (!targetUri) {
         await vscode.window.showWarningMessage("Open a Markdown file before launching the enhanced preview.");
         return;
       }
-
       await vscode.commands.executeCommand("markdown.showPreviewToSide", targetUri);
     }),
     vscode.commands.registerCommand("markdownTablesExtended.openFastTableView", async (uri) => {
@@ -31,9 +34,11 @@ function activate(context) {
       md.renderer.rules.table_open = (tokens, idx, options, env, self) => {
         const token = tokens[idx];
         token.attrJoin("class", "mte-table");
+        if (Array.isArray(token.map)) {
+          token.attrSet("data-mte-source-line", String(token.map[0] + 1));
+        }
         return defaultTableOpen(tokens, idx, options, env, self);
       };
-
       return md;
     }
   };
@@ -41,17 +46,21 @@ function activate(context) {
 
 async function openFastTableView(context, uri) {
   const document = await getMarkdownDocument(uri);
-
   if (!document) {
     await vscode.window.showWarningMessage("Open a Markdown file before launching the fast table view.");
     return;
   }
 
-  const tables = extractMarkdownTables(document.getText());
-
-  if (!tables.length) {
-    await vscode.window.showInformationMessage("No Markdown table found in this file.");
-    return;
+  const key = document.uri.toString();
+  let session = fastViewSessions.get(key);
+  if (!session) {
+    const tables = prepareTables(extractMarkdownTables(document.getText()));
+    if (!tables.length) {
+      await vscode.window.showInformationMessage("No Markdown table found in this file.");
+      return;
+    }
+    session = createFastViewSession(document, tables);
+    fastViewSessions.set(key, session);
   }
 
   const panel = vscode.window.createWebviewPanel(
@@ -64,107 +73,27 @@ async function openFastTableView(context, uri) {
     }
   );
 
-  panel.webview.html = getFastTableHtml(context, panel.webview, document, tables);
-  watchFastTableDocument(panel, document);
+  panel.webview.html = getFastTableHtml(context, panel.webview, session);
+  attachFastTablePanel(panel, session);
 }
 
 async function getMarkdownDocument(uri) {
   if (uri) {
     return vscode.workspace.openTextDocument(uri);
   }
-
   const activeDocument = vscode.window.activeTextEditor?.document;
-  if (activeDocument?.languageId === "markdown") {
-    return activeDocument;
-  }
-
-  return undefined;
+  return activeDocument?.languageId === "markdown" ? activeDocument : undefined;
 }
 
-function extractMarkdownTables(text) {
-  const lines = text.split(/\r?\n/);
-  const tables = [];
-  let index = 0;
-
-  while (index < lines.length - 1) {
-    if (!isPotentialTableLine(lines[index]) || !isSeparatorLine(lines[index + 1])) {
-      index += 1;
-      continue;
-    }
-
-    const headers = splitMarkdownRow(lines[index]);
-    const rows = [];
-    const startLine = index + 1;
-    index += 2;
-
-    while (index < lines.length && isPotentialTableLine(lines[index])) {
-      const cells = splitMarkdownRow(lines[index]);
-      rows.push(normalizeRowLength(cells, headers.length));
-      index += 1;
-    }
-
-    tables.push({
-      title: "Table line " + startLine,
-      startLine,
-      headers,
-      rows
-    });
-  }
-
-  return tables;
-}
-
-function isPotentialTableLine(line) {
-  return line.includes("|") && line.trim().length > 0;
-}
-
-function isSeparatorLine(line) {
-  const cells = splitMarkdownRow(line);
-  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
-}
-
-function splitMarkdownRow(line) {
-  const trimmed = line.trim();
-  const withoutOuterPipes = trimmed.replace(/^\|/, "").replace(/\|$/, "");
-  const cells = [];
-  let current = "";
-  let escaped = false;
-
-  for (const char of withoutOuterPipes) {
-    if (escaped) {
-      current += char;
-      escaped = false;
-    } else if (char === "\\") {
-      escaped = true;
-    } else if (char === "|") {
-      cells.push(current.trim());
-      current = "";
-    } else {
-      current += char;
-    }
-  }
-
-  cells.push(current.trim());
-  return cells;
-}
-
-function normalizeRowLength(cells, length) {
-  const row = cells.slice(0, length);
-  while (row.length < length) {
-    row.push("");
-  }
-  return row;
-}
-
-function getFastTableHtml(context, webview, document, tables) {
+function getFastTableHtml(context, webview, session) {
   const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, "media", "fast-view.js"));
   const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, "media", "fast-view.css"));
   const nonce = getNonce();
-  const payload = escapeHtml(JSON.stringify({
-    fileName: document.fileName,
-    updatedAt: Date.now(),
-    tables
-  }));
+  const payload = serializeWebviewPayload({
+    updatedAt: session.updatedAt,
+    version: session.version,
+    tables: session.tables.map(getTablePayload)
+  });
 
   return `<!doctype html>
 <html lang="en">
@@ -195,85 +124,172 @@ function getFastTableHtml(context, webview, document, tables) {
 </html>`;
 }
 
-function watchFastTableDocument(panel, document) {
-  let refreshTimer;
-  let refreshInProgress = false;
-  let lastText = document.getText();
-  let revision = 0;
+function createFastViewSession(document, tables) {
+  const session = {
+    key: document.uri.toString(),
+    uri: document.uri,
+    tables,
+    publishedTables: tables,
+    lastText: document.getText(),
+    documentVersion: document.version,
+    version: 0,
+    updatedAt: Date.now(),
+    panels: new Set(),
+    panelSubscriptions: new Map(),
+    subscriptions: [],
+    refreshTimer: undefined,
+    refreshInProgress: false,
+    refreshRequested: false,
+    needsFullRefresh: false,
+    changeSequence: 0
+  };
 
-  const refresh = async (force = false) => {
-    if (refreshInProgress) {
-      return;
-    }
-
-    refreshInProgress = true;
-    const latestDocument = vscode.workspace.textDocuments.find((candidate) => candidate.uri.toString() === document.uri.toString());
-    try {
-      const text = latestDocument ? latestDocument.getText() : await readWorkspaceFile(document.uri);
-      if (text === undefined || (!force && text === lastText)) {
+  session.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.document.uri.toString() !== session.key) {
         return;
       }
-
-      lastText = text;
-      revision += 1;
-      await panel.webview.postMessage({
-        type: "tablesUpdated",
-        fileName: document.fileName,
-        updatedAt: Date.now(),
-        revision,
-        tables: extractMarkdownTables(text)
-      });
-    } finally {
-      refreshInProgress = false;
-    }
-  };
-
-  const queueRefresh = (delay = FAST_VIEW_REFRESH_DELAY) => {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => {
-      refresh();
-    }, delay);
-  };
-
-  const changeSubscription = vscode.workspace.onDidChangeTextDocument((event) => {
-    if (event.document.uri.toString() !== document.uri.toString()) {
-      return;
-    }
-
-    queueRefresh();
-  });
-
-  const saveSubscription = vscode.workspace.onDidSaveTextDocument((savedDocument) => {
-    if (savedDocument.uri.toString() === document.uri.toString()) {
-      queueRefresh(0);
-    }
-  });
-
-  const closeSubscription = vscode.workspace.onDidCloseTextDocument((closedDocument) => {
-    if (closedDocument.uri.toString() === document.uri.toString()) {
-      clearTimeout(refreshTimer);
-    }
-  });
-
-  const messageSubscription = panel.webview.onDidReceiveMessage((message) => {
-    if (message?.type === "webviewReady" || message?.type === "requestRefresh") {
-      refresh(true);
-    }
-  });
+      handleDocumentChange(session, event);
+    }),
+    vscode.workspace.onDidSaveTextDocument((savedDocument) => {
+      if (savedDocument.uri.toString() === session.key) {
+        session.changeSequence += 1;
+        session.needsFullRefresh = true;
+        queueSessionRefresh(session, 0);
+      }
+    })
+  );
 
   const fileWatcher = createFastViewFileWatcher(document.uri);
-  fileWatcher?.onDidChange(() => queueRefresh());
-  fileWatcher?.onDidCreate(() => queueRefresh());
-  fileWatcher?.onDidDelete(() => queueRefresh());
+  if (fileWatcher) {
+    fileWatcher.onDidChange(() => {
+      session.changeSequence += 1;
+      session.needsFullRefresh = true;
+      queueSessionRefresh(session);
+    });
+    fileWatcher.onDidCreate(() => {
+      session.changeSequence += 1;
+      session.needsFullRefresh = true;
+      queueSessionRefresh(session);
+    });
+    fileWatcher.onDidDelete(() => {
+      session.changeSequence += 1;
+      session.needsFullRefresh = true;
+      queueSessionRefresh(session);
+    });
+    session.subscriptions.push(fileWatcher);
+  }
+  return session;
+}
+
+function attachFastTablePanel(panel, session) {
+  session.panels.add(panel);
+  const messageSubscription = panel.webview.onDidReceiveMessage((message) => {
+    if (message?.type === "webviewReady") {
+      postSessionSnapshot(panel, session);
+    }
+  });
+  session.panelSubscriptions.set(panel, messageSubscription);
 
   panel.onDidDispose(() => {
-    clearTimeout(refreshTimer);
-    changeSubscription.dispose();
-    saveSubscription.dispose();
-    closeSubscription.dispose();
-    messageSubscription.dispose();
-    fileWatcher?.dispose();
+    session.panels.delete(panel);
+    session.panelSubscriptions.get(panel)?.dispose();
+    session.panelSubscriptions.delete(panel);
+    if (!session.panels.size) {
+      disposeFastViewSession(session);
+    }
   });
+}
+
+function handleDocumentChange(session, event) {
+  session.changeSequence += 1;
+  if (!session.needsFullRefresh) {
+    const metadataChange = applyMetadataOnlyChange(session, event);
+    if (metadataChange) {
+      session.tables = metadataChange.tables;
+      session.lastText = metadataChange.lastText;
+      session.documentVersion = metadataChange.documentVersion;
+      queueSessionRefresh(session);
+      return;
+    }
+  }
+  session.needsFullRefresh = true;
+  queueSessionRefresh(session);
+}
+
+function queueSessionRefresh(session, delay = FAST_VIEW_REFRESH_DELAY) {
+  clearTimeout(session.refreshTimer);
+  session.refreshTimer = setTimeout(() => refreshFastViewSession(session), delay);
+}
+
+async function refreshFastViewSession(session) {
+  if (session.refreshInProgress) {
+    session.refreshRequested = true;
+    return;
+  }
+  session.refreshInProgress = true;
+  const refreshSequence = session.changeSequence;
+  try {
+    if (session.needsFullRefresh) {
+      const latestDocument = vscode.workspace.textDocuments.find((candidate) => candidate.uri.toString() === session.key);
+      const text = latestDocument ? latestDocument.getText() : await readWorkspaceFile(session.uri);
+      if (text === undefined) {
+        return;
+      }
+      if (text !== session.lastText) {
+        session.tables = prepareTables(extractMarkdownTables(text), session.tables);
+        session.lastText = text;
+      }
+      session.documentVersion = latestDocument?.version ?? session.documentVersion + 1;
+      session.needsFullRefresh = false;
+      if (refreshSequence !== session.changeSequence) {
+        session.needsFullRefresh = true;
+        session.refreshRequested = true;
+      }
+    }
+    publishSessionChanges(session);
+  } finally {
+    session.refreshInProgress = false;
+    if (session.refreshRequested) {
+      session.refreshRequested = false;
+      queueSessionRefresh(session, 0);
+    }
+  }
+}
+
+function publishSessionChanges(session) {
+  const diff = diffTableSets(session.publishedTables, session.tables);
+  if (!diff.hasChanges) {
+    return;
+  }
+
+  session.version += 1;
+  session.updatedAt = Date.now();
+  const message = {
+    type: "tablesPatch",
+    version: session.version,
+    updatedAt: session.updatedAt,
+    metadata: session.tables.map(getTableMetadata),
+    changedTables: diff.changedTables.map(getTablePayload),
+    removedIds: diff.removedIds
+  };
+  session.panels.forEach((panel) => panel.webview.postMessage(message));
+  session.publishedTables = session.tables;
+}
+
+function postSessionSnapshot(panel, session) {
+  panel.webview.postMessage({
+    type: "tablesSnapshot",
+    version: session.version,
+    updatedAt: session.updatedAt,
+    tables: session.tables.map(getTablePayload)
+  });
+}
+
+function disposeFastViewSession(session) {
+  clearTimeout(session.refreshTimer);
+  session.subscriptions.forEach((subscription) => subscription.dispose());
+  fastViewSessions.delete(session.key);
 }
 
 async function readWorkspaceFile(uri) {
@@ -289,27 +305,17 @@ function createFastViewFileWatcher(uri) {
   if (uri.scheme !== "file") {
     return undefined;
   }
-
   const folder = vscode.Uri.file(path.dirname(uri.fsPath));
   const pattern = new vscode.RelativePattern(folder, path.basename(uri.fsPath));
   return vscode.workspace.createFileSystemWatcher(pattern);
 }
 
-function escapeHtml(value) {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 function getNonce() {
   let text = "";
   const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-
-  for (let i = 0; i < 32; i += 1) {
+  for (let index = 0; index < 32; index += 1) {
     text += possible.charAt(Math.floor(Math.random() * possible.length));
   }
-
   return text;
 }
 

@@ -3,6 +3,7 @@
   const OVERSCAN = 16;
   const MAX_FILTER_VALUES = 500;
   const MIN_COLUMN_WIDTH = 64;
+  const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
   const vscode = acquireVsCodeApi();
 
   let data = JSON.parse(document.getElementById("mte-data").textContent);
@@ -19,7 +20,16 @@
   let sort = savedViewState.sort || null;
   let filters = deserializeFilters(savedViewState.filters);
   let viewRows = [];
+  let viewVersion = 0;
   let activePopover = null;
+  let rowPool = [];
+  let renderFrame = 0;
+  let forceNextRender = true;
+  let lastRenderedRange = { start: -1, end: -1, version: -1, template: "" };
+  let lastScrollLeft = viewport.scrollLeft;
+  let lastScrollTop = viewport.scrollTop;
+  let renderedHeaderSignature = "";
+  const tableCaches = new Map();
 
   tableSelect.addEventListener("change", () => {
     currentTableIndex = Number(tableSelect.value);
@@ -31,16 +41,24 @@
   });
 
   viewport.addEventListener("scroll", () => {
-    syncHeaderScroll();
-    renderRows();
+    if (viewport.scrollLeft !== lastScrollLeft) {
+      lastScrollLeft = viewport.scrollLeft;
+      syncHeaderScroll();
+    }
+    if (viewport.scrollTop !== lastScrollTop) {
+      lastScrollTop = viewport.scrollTop;
+      scheduleRowsRender();
+    }
   });
   window.addEventListener("resize", () => {
     syncHeaderScroll();
-    renderRows();
+    scheduleRowsRender(true);
   });
   window.addEventListener("message", (event) => {
-    if (event.data?.type === "tablesUpdated") {
-      updateData(event.data);
+    if (event.data?.type === "tablesSnapshot") {
+      applySnapshot(event.data);
+    } else if (event.data?.type === "tablesPatch") {
+      applyPatch(event.data);
     }
   });
 
@@ -61,11 +79,34 @@
     });
 
     reconcileStateWithTable(table);
+    renderHeaderStructure(true);
     applyState();
   }
 
   function getTable() {
     return data.tables[currentTableIndex];
+  }
+
+  function getTableCache(table) {
+    let cache = tableCaches.get(table.id);
+    if (!cache || cache.signature !== table.signature) {
+      cache = {
+        signature: table.signature,
+        rows: table.rows.map((row) => row.map((value) => String(value || ""))),
+        columnValues: new Map()
+      };
+      tableCaches.set(table.id, cache);
+    }
+    return cache;
+  }
+
+  function getColumnValues(table, columnIndex) {
+    const cache = getTableCache(table);
+    if (!cache.columnValues.has(columnIndex)) {
+      const values = Array.from(new Set(cache.rows.map((row) => row[columnIndex] || ""))).sort(COLLATOR.compare);
+      cache.columnValues.set(columnIndex, values);
+    }
+    return cache.columnValues.get(columnIndex);
   }
 
   function renderTableOptions() {
@@ -82,20 +123,44 @@
     tableSelect.value = String(currentTableIndex);
   }
 
-  function updateData(nextData) {
+  function applySnapshot(nextData) {
+    if (Number.isInteger(data.version) && nextData.version < data.version) {
+      return;
+    }
+    replaceData(nextData.tables, nextData, true);
+  }
+
+  function applyPatch(nextData) {
+    if (Number.isInteger(data.version) && nextData.version <= data.version) {
+      return;
+    }
+    const currentById = new Map(data.tables.map((table) => [table.id, table]));
+    const changedById = new Map(nextData.changedTables.map((table) => [table.id, table]));
+    const nextTables = nextData.metadata.map((metadata) => {
+      return changedById.get(metadata.id) || { ...currentById.get(metadata.id), ...metadata };
+    });
+    nextData.removedIds.forEach((id) => tableCaches.delete(id));
+    const activeTableId = getTable()?.id;
+    replaceData(nextTables, nextData, changedById.has(activeTableId));
+  }
+
+  function replaceData(nextTables, nextData, contentChanged) {
     const previousWidths = columnWidths;
     const previousTable = getTable();
+    const previousId = previousTable?.id;
     const previousStartLine = previousTable?.startLine;
     const previousIdentity = previousTable ? getTableIdentity(previousTable) : undefined;
 
     data = {
-      fileName: nextData.fileName,
       updatedAt: nextData.updatedAt,
-      revision: nextData.revision,
-      tables: nextData.tables
+      version: nextData.version,
+      tables: nextTables
     };
 
-    let matchingIndex = data.tables.findIndex((table) => table.startLine === previousStartLine);
+    let matchingIndex = data.tables.findIndex((table) => table.id === previousId);
+    if (matchingIndex < 0) {
+      matchingIndex = data.tables.findIndex((table) => table.startLine === previousStartLine);
+    }
     if (matchingIndex < 0 && previousIdentity) {
       matchingIndex = data.tables.findIndex((table) => getTableIdentity(table) === previousIdentity);
     }
@@ -109,8 +174,21 @@
       return;
     }
 
-    columnWidths = table.headers.map((headerText, index) => previousWidths[index] || estimateColumnWidth(table, headerText, index));
+    if (!contentChanged && table.id === previousId) {
+      summary.textContent = viewRows.length + " visible rows / " + table.rows.length + " rows" + getRefreshLabel();
+      persistViewState();
+      return;
+    }
+
+    if (table.id !== previousId) {
+      columnWidths = [];
+      sort = null;
+      filters = new Map();
+    }
+    const reusableWidths = table.id === previousId ? previousWidths : [];
+    columnWidths = table.headers.map((headerText, index) => reusableWidths[index] || estimateColumnWidth(table, headerText, index));
     reconcileStateWithTable(table);
+    renderHeaderStructure();
     applyState();
   }
 
@@ -119,7 +197,10 @@
   }
 
   function findSavedTableIndex(savedState) {
-    let index = data.tables.findIndex((table) => table.startLine === savedState.tableStartLine);
+    let index = data.tables.findIndex((table) => table.id === savedState.tableId);
+    if (index < 0) {
+      index = data.tables.findIndex((table) => table.startLine === savedState.tableStartLine);
+    }
     if (index < 0 && savedState.tableIdentity) {
       index = data.tables.findIndex((table) => getTableIdentity(table) === savedState.tableIdentity);
     }
@@ -145,6 +226,7 @@
 
     vscode.setState({
       currentTableIndex,
+      tableId: table.id,
       tableStartLine: table.startLine,
       tableIdentity: getTableIdentity(table),
       columnWidths,
@@ -156,7 +238,7 @@
   function estimateColumnWidth(table, headerText, index) {
     const contentLength = Math.max(
       headerText.length,
-      ...table.rows.slice(0, 250).map((row) => String(row[index] || "").length)
+      ...getTableCache(table).rows.slice(0, 250).map((row) => (row[index] || "").length)
     );
     return Math.min(420, Math.max(110, contentLength * 8 + 42));
   }
@@ -177,6 +259,8 @@
     tableSelect.replaceChildren();
     header.replaceChildren();
     rowsLayer.replaceChildren();
+    rowPool = [];
+    renderedHeaderSignature = "";
     spacer.style.height = "0";
     summary.textContent = "No Markdown table found" + getRefreshLabel();
   }
@@ -192,9 +276,10 @@
       return;
     }
 
-    viewRows = table.rows.filter((row) => {
+    const cache = getTableCache(table);
+    viewRows = cache.rows.filter((row) => {
       for (const [columnIndex, allowed] of filters.entries()) {
-        if (!allowed.has(String(row[columnIndex] || ""))) {
+        if (!allowed.has(row[columnIndex] || "")) {
           return false;
         }
       }
@@ -204,28 +289,29 @@
     if (sort) {
       const multiplier = sort.direction === "asc" ? 1 : -1;
       viewRows = [...viewRows].sort((left, right) => {
-        return String(left[sort.columnIndex] || "").localeCompare(String(right[sort.columnIndex] || ""), undefined, {
-          numeric: true,
-          sensitivity: "base"
-        }) * multiplier;
+        return COLLATOR.compare(left[sort.columnIndex] || "", right[sort.columnIndex] || "") * multiplier;
       });
     }
 
+    viewVersion += 1;
     spacer.style.height = viewRows.length * ROW_HEIGHT + "px";
-    rowsLayer.style.width = columnWidths.reduce((total, width) => total + width, 0) + "px";
     summary.textContent = viewRows.length + " visible rows / " + table.rows.length + " rows" + getRefreshLabel();
-    renderHeader();
+    updateGridLayout();
+    updateHeaderState();
     syncHeaderScroll();
-    renderRows();
+    scheduleRowsRender(true);
     persistViewState();
   }
 
-  function renderHeader() {
+  function renderHeaderStructure(force = false) {
     const table = getTable();
-    header.replaceChildren();
-    header.style.gridTemplateColumns = getGridTemplate();
-    header.style.width = columnWidths.reduce((total, width) => total + width, 0) + "px";
+    const signature = table ? table.headers.join("\u001f") : "";
+    if (!force && signature === renderedHeaderSignature) {
+      return;
+    }
 
+    header.replaceChildren();
+    renderedHeaderSignature = signature;
     table.headers.forEach((label, columnIndex) => {
       const cell = document.createElement("div");
       cell.className = "headerCell";
@@ -238,17 +324,13 @@
 
       const sortButton = document.createElement("button");
       sortButton.className = "sortButton";
-      sortButton.textContent = sort?.columnIndex === columnIndex ? (sort.direction === "asc" ? "\u2191" : "\u2193") : "\u21c5";
-      sortButton.title = "Sort";
+      sortButton.dataset.columnIndex = String(columnIndex);
       sortButton.addEventListener("click", () => toggleSort(columnIndex));
 
       const filterButton = document.createElement("button");
       filterButton.className = "filterButton";
+      filterButton.dataset.columnIndex = String(columnIndex);
       filterButton.textContent = "\u25be";
-      const isFiltered = filters.has(columnIndex);
-      filterButton.classList.toggle("active", isFiltered);
-      filterButton.title = isFiltered ? "Filtre actif" : "Filtrer";
-      filterButton.setAttribute("aria-label", isFiltered ? "Filtre actif sur cette colonne" : "Filtrer cette colonne");
       filterButton.addEventListener("click", (event) => openFilter(columnIndex, filterButton, event));
 
       const resizeHandle = document.createElement("span");
@@ -258,39 +340,112 @@
       cell.append(text, sortButton, filterButton, resizeHandle);
       header.appendChild(cell);
     });
+    updateGridLayout();
+    updateHeaderState();
+  }
 
-    syncHeaderScroll();
+  function updateHeaderState() {
+    header.querySelectorAll(".sortButton").forEach((button) => {
+      const columnIndex = Number(button.dataset.columnIndex);
+      const isSorted = sort?.columnIndex === columnIndex;
+      button.textContent = isSorted ? (sort.direction === "asc" ? "\u2191" : "\u2193") : "\u21c5";
+      button.title = isSorted ? "Tri " + (sort.direction === "asc" ? "ascendant" : "descendant") : "Trier";
+      button.setAttribute("aria-label", button.title);
+    });
+
+    header.querySelectorAll(".filterButton").forEach((button) => {
+      const columnIndex = Number(button.dataset.columnIndex);
+      const isFiltered = filters.has(columnIndex);
+      button.classList.toggle("active", isFiltered);
+      button.title = isFiltered ? "Filtre actif" : "Filtrer";
+      button.setAttribute("aria-label", isFiltered ? "Filtre actif sur cette colonne" : "Filtrer cette colonne");
+    });
+  }
+
+  function updateGridLayout() {
+    const width = columnWidths.reduce((total, value) => total + value, 0) + "px";
+    header.style.gridTemplateColumns = getGridTemplate();
+    header.style.width = width;
+    rowsLayer.style.width = width;
+    forceNextRender = true;
   }
 
   function syncHeaderScroll() {
     header.style.transform = "translateX(" + -viewport.scrollLeft + "px)";
   }
 
-  function renderRows() {
+  function scheduleRowsRender(force = false) {
+    forceNextRender = forceNextRender || force;
+    if (renderFrame) {
+      return;
+    }
+    renderFrame = requestAnimationFrame(() => {
+      renderFrame = 0;
+      renderRows(forceNextRender);
+      forceNextRender = false;
+    });
+  }
+
+  function renderRows(force = false) {
     const viewportHeight = viewport.clientHeight;
     const scrollTop = viewport.scrollTop;
     const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
     const end = Math.min(viewRows.length, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN);
     const template = getGridTemplate();
+    if (!force &&
+        start === lastRenderedRange.start &&
+        end === lastRenderedRange.end &&
+        viewVersion === lastRenderedRange.version &&
+        template === lastRenderedRange.template) {
+      return;
+    }
 
-    rowsLayer.replaceChildren();
+    const table = getTable();
+    const requiredRows = Math.max(0, end - start);
+    ensureRowPool(requiredRows, table?.headers.length || 0);
 
-    for (let index = start; index < end; index += 1) {
+    rowPool.forEach((rowElement, poolIndex) => {
+      if (poolIndex >= requiredRows) {
+        rowElement.hidden = true;
+        return;
+      }
+      const rowIndex = start + poolIndex;
+      const values = viewRows[rowIndex];
+      rowElement.hidden = false;
+      rowElement.style.top = rowIndex * ROW_HEIGHT + "px";
+      rowElement.style.gridTemplateColumns = template;
+      Array.from(rowElement.children).forEach((cell, columnIndex) => {
+        const value = values[columnIndex] || "";
+        const alignment = table.alignments?.[columnIndex];
+        cell.style.justifyContent = alignment === "right" ? "flex-end" : alignment === "center" ? "center" : "flex-start";
+        if (cell.textContent !== value) {
+          cell.textContent = value;
+          cell.title = value;
+        }
+      });
+    });
+
+    lastRenderedRange = { start, end, version: viewVersion, template };
+  }
+
+  function ensureRowPool(requiredRows, columnCount) {
+    while (rowPool.length < requiredRows) {
       const row = document.createElement("div");
       row.className = "row";
-      row.style.top = index * ROW_HEIGHT + "px";
-      row.style.gridTemplateColumns = template;
-
-      viewRows[index].forEach((value) => {
+      rowsLayer.appendChild(row);
+      rowPool.push(row);
+    }
+    rowPool.forEach((row) => {
+      if (row.children.length === columnCount) {
+        return;
+      }
+      row.replaceChildren();
+      for (let index = 0; index < columnCount; index += 1) {
         const cell = document.createElement("div");
         cell.className = "cell";
-        cell.textContent = value;
-        cell.title = value;
         row.appendChild(cell);
-      });
-
-      rowsLayer.appendChild(row);
-    }
+      }
+    });
   }
 
   function toggleSort(columnIndex) {
@@ -310,9 +465,8 @@
     closePopover();
 
     const table = getTable();
-    const values = Array.from(new Set(table.rows.map((row) => String(row[columnIndex] || ""))))
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
-    const selected = new Set(filters.get(columnIndex) || values);
+    const values = getColumnValues(table, columnIndex);
+    let selected = new Set(filters.get(columnIndex) || values);
     const getMatches = () => {
       const query = search.value.trim().toLocaleLowerCase();
       return values.filter((value) => value.toLocaleLowerCase().includes(query));
@@ -323,7 +477,7 @@
 
     const search = document.createElement("input");
     search.type = "search";
-    search.placeholder = "Search...";
+    search.placeholder = "Rechercher...";
 
     const list = document.createElement("div");
     list.className = "filterValues";
@@ -348,7 +502,7 @@
         });
 
         const text = document.createElement("span");
-        text.textContent = value || "(empty)";
+        text.textContent = value || "(vide)";
         label.append(checkbox, text);
         list.appendChild(label);
       });
@@ -379,7 +533,7 @@
     const apply = createIconButton("Appliquer le filtre", "M4 12.5 9 17.5 20 6.5");
     apply.classList.add("primary");
     apply.addEventListener("click", () => {
-      const nextSelected = getAppliedSelection(search, selected, values, getMatches);
+      const nextSelected = new Set(selected);
       if (nextSelected.size === values.length) {
         filters.delete(columnIndex);
       } else {
@@ -390,13 +544,16 @@
     });
 
     toolbar.append(selectAll, selectNone, clear, apply);
-    search.addEventListener("input", renderValues);
+    search.addEventListener("input", () => {
+      selected = new Set(getMatches());
+      renderValues();
+    });
     popover.append(search, toolbar, list);
     document.body.appendChild(popover);
 
     const rect = anchor.getBoundingClientRect();
-    popover.style.left = Math.min(rect.left, window.innerWidth - 320) + "px";
-    popover.style.top = rect.bottom + 6 + "px";
+    popover.style.left = Math.max(6, Math.min(rect.left, window.innerWidth - popover.offsetWidth - 6)) + "px";
+    popover.style.top = Math.min(rect.bottom + 6, window.innerHeight - popover.offsetHeight - 6) + "px";
 
     activePopover = popover;
     renderValues();
@@ -411,14 +568,6 @@
     button.setAttribute("aria-label", label);
     button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + pathData + '"></path></svg>';
     return button;
-  }
-
-  function getAppliedSelection(search, selected, values, getMatches) {
-    if (!search.value.trim()) {
-      return new Set(selected);
-    }
-
-    return new Set(getMatches().filter((value) => selected.has(value)));
   }
 
   function getRefreshLabel() {
@@ -443,8 +592,8 @@
 
     function onMouseMove(moveEvent) {
       columnWidths[columnIndex] = Math.max(MIN_COLUMN_WIDTH, startWidth + moveEvent.clientX - startX);
-      renderHeader();
-      renderRows();
+      updateGridLayout();
+      scheduleRowsRender(true);
     }
 
     function onMouseUp() {

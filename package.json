@@ -2,7 +2,7 @@
   "name": "markdown-tables-extended",
   "displayName": "Markdown Tables Extended",
   "description": "Interactive Markdown preview tables with sticky headers and column filters.",
-  "version": "0.0.6",
+  "version": "0.1.1",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -67,7 +67,8 @@
     ]
   },
   "scripts": {
-    "lint": "node --check src/extension.js && node --check media/preview.js && node --check media/fast-view.js",
+    "lint": "node --check src/extension.js && node --check src/document-changes.js && node --check src/markdown-tables.js && node --check src/table-updates.js && node --check src/webview-payload.js && node --check media/preview.js && node --check media/fast-view.js",
+    "test": "node --test src/*.test.js",
     "package": "vsce package"
   },
   "devDependencies": {
