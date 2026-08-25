@@ -407,11 +407,13 @@
     rowPool.forEach((rowElement, poolIndex) => {
       if (poolIndex >= requiredRows) {
         rowElement.hidden = true;
+        rowElement.style.display = "none";
         return;
       }
       const rowIndex = start + poolIndex;
       const values = viewRows[rowIndex];
       rowElement.hidden = false;
+      rowElement.style.removeProperty("display");
       rowElement.style.top = rowIndex * ROW_HEIGHT + "px";
       rowElement.style.gridTemplateColumns = template;
       Array.from(rowElement.children).forEach((cell, columnIndex) => {

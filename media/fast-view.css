@@ -148,6 +148,10 @@ button {
   border-bottom: 1px solid var(--vscode-panel-border);
 }
 
+.row[hidden] {
+  display: none;
+}
+
 .cell {
   display: flex;
   align-items: center;
