@@ -513,7 +513,7 @@
 
     const selectAll = createIconButton("Cocher les valeurs affichées", "M4 7.5 8 11.5 16 3.5 M4 13.5 8 17.5 20 5.5");
     selectAll.addEventListener("click", () => {
-      getMatches().forEach((value) => selected.add(value));
+      selected = new Set(getMatches());
       renderValues();
     });
 
@@ -532,7 +532,7 @@
 
     const apply = createIconButton("Appliquer le filtre", "M4 12.5 9 17.5 20 6.5");
     apply.classList.add("primary");
-    apply.addEventListener("click", () => {
+    const applySelection = () => {
       const nextSelected = new Set(selected);
       if (nextSelected.size === values.length) {
         filters.delete(columnIndex);
@@ -541,12 +541,21 @@
       }
       closePopover();
       applyState();
-    });
+    };
+    apply.addEventListener("click", applySelection);
 
     toolbar.append(selectAll, selectNone, clear, apply);
-    search.addEventListener("input", () => {
+    const selectSearchResults = () => {
       selected = new Set(getMatches());
       renderValues();
+    };
+    search.addEventListener("input", selectSearchResults);
+    search.addEventListener("search", selectSearchResults);
+    search.addEventListener("keydown", (keyboardEvent) => {
+      if (keyboardEvent.key === "Enter") {
+        keyboardEvent.preventDefault();
+        applySelection();
+      }
     });
     popover.append(search, toolbar, list);
     document.body.appendChild(popover);

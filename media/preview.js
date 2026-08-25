@@ -244,7 +244,7 @@
 
     const selectAllButton = createIconButton("Cocher les valeurs affichées", "M4 7.5 8 11.5 16 3.5 M4 13.5 8 17.5 20 5.5");
     selectAllButton.addEventListener("click", () => {
-      getMatchingValues().forEach((value) => selected.add(value));
+      selected = new Set(getMatchingValues());
       renderValues();
     });
 
@@ -263,7 +263,7 @@
 
     const applyButton = createIconButton("Appliquer le filtre", "M4 12.5 9 17.5 20 6.5");
     applyButton.classList.add("primary");
-    applyButton.addEventListener("click", () => {
+    const applySelection = () => {
       const nextSelected = new Set(selected);
       if (nextSelected.size === values.length) {
         state.filters.delete(columnIndex);
@@ -272,14 +272,17 @@
       }
       applyTableState(table, state);
       closePopover();
-    });
+    };
+    applyButton.addEventListener("click", applySelection);
 
     toolbar.append(selectAllButton, selectNoneButton, clearButton, applyButton);
 
-    search.addEventListener("input", () => {
+    const selectSearchResults = () => {
       selected = new Set(getMatchingValues());
       renderValues();
-    });
+    };
+    search.addEventListener("input", selectSearchResults);
+    search.addEventListener("search", selectSearchResults);
     popover.append(search, toolbar, valuesContainer);
     document.body.appendChild(popover);
     positionPopover(popover, button);
@@ -296,6 +299,11 @@
     }
 
     function onKeyDown(event) {
+      if (event.key === "Enter" && event.target === search) {
+        event.preventDefault();
+        applySelection();
+        return;
+      }
       if (event.key === "Escape") {
         closePopover();
       }
