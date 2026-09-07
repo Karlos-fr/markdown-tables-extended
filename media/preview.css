@@ -92,7 +92,7 @@
 }
 
 .markdown-body th.mte-filtered .mte-filter-button {
-  color: var(--vscode-notificationsWarningIcon-foreground, #cca700);
+  color: #ffcc00;
 }
 
 .markdown-body .mte-sort-button {

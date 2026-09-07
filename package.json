@@ -2,7 +2,7 @@
   "name": "markdown-tables-extended",
   "displayName": "Markdown Tables Extended",
   "description": "Interactive Markdown preview tables with sticky headers and column filters.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -72,6 +72,7 @@
     "package": "vsce package"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.6.0"
+    "@vscode/vsce": "^3.6.0",
+    "jsdom": "^26.1.0"
   }
 }

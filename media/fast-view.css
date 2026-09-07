@@ -103,7 +103,7 @@ button {
 }
 
 .filterButton.active {
-  color: var(--vscode-notificationsWarningIcon-foreground, #cca700);
+  color: #ffcc00;
 }
 
 .sortButton:hover,
